@@ -108,6 +108,8 @@ export function classifyInvocation(args: readonly string[], config: Config): Inv
   if (daemonIndex >= 0) return daemonInvocation(appArgs.slice(daemonIndex + 1));
   // Desktop (26.1021+) reads its startup requirements with `--print-startup-config` before it starts.
   if (appArgs.some(printsAndExits)) return { kind: "delegate" };
+  // Desktop (26.1201.41126+) runs `codex app-server --startup-oauth`.
+  if (appArgs.includes("--startup-oauth")) return { kind: "delegate" };
 
   if (appArgs.includes("proxy")) {
     const configuredSocket = optionValue(appArgs, "--sock");
