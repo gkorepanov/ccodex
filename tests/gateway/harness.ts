@@ -38,11 +38,11 @@ export class Client {
     });
   }
 
-  public static async connect(socketPath: string, name = "codex_desktop"): Promise<Client> {
+  public static async connect(socketPath: string, name = "codex_desktop", title = "Test"): Promise<Client> {
     const socket = new WebSocket("ws://ccodex/rpc", { createConnection: () => createConnection(socketPath), perMessageDeflate: false });
     await new Promise((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
     const client = new Client(socket);
-    client.initialized = await client.request("initialize", { clientInfo: { name, title: "Test", version: "1" }, capabilities: { experimentalApi: true } });
+    client.initialized = await client.request("initialize", { clientInfo: { name, title, version: "1" }, capabilities: { experimentalApi: true } });
     client.socket.send(JSON.stringify({ method: "initialized" }));
     return client;
   }
@@ -97,7 +97,7 @@ export interface TestGateway {
   readonly root: string;
   readonly config: Config;
   readonly server: GatewayServer;
-  connect(name?: string): Promise<Client>;
+  connect(name?: string, title?: string): Promise<Client>;
   stop(): Promise<void>;
 }
 
@@ -122,8 +122,8 @@ export async function startTestGateway(overrides: Partial<Config> = {}, meta?: o
   const clients: Client[] = [];
   return {
     root, config, server,
-    async connect(name) {
-      const client = await Client.connect(config.publicSocket, name);
+    async connect(name, title) {
+      const client = await Client.connect(config.publicSocket, name, title);
       clients.push(client);
       return client;
     },
