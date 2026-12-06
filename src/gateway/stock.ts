@@ -153,11 +153,11 @@ export class StockClient {
     void this.send(JSON.stringify(params === undefined ? { method } : { method, params })).catch(() => undefined);
   }
 
-  public request<T = any>(method: string, params?: unknown): Promise<T> {
+  public request<T = any>(method: string, params?: unknown, trace?: unknown): Promise<T> {
     const id = `ccodex-up:${++this.nextId}`;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.send(JSON.stringify({ id, method, params })).catch((error: Error) => {
+      this.send(JSON.stringify({ id, method, params, trace })).catch((error: Error) => {
         this.pending.delete(id);
         reject(error);
       });

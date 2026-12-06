@@ -6,26 +6,34 @@ import type { Connection } from "./connection.js";
 import type { Gateway } from "./server.js";
 
 const TRACK_MS = 30 * 60_000;
+const DESKTOP_PROVISIONAL_TITLE = "New chat";
 const collapse = (text: string) => text.replace(/\s+/gu, " ").trim();
 
 /**
  * With `rename_prompt` set, CCodex names every new thread itself: after the first `turn/start` one ephemeral
- * stock turn on the title model writes the title. Desktop's own title turn gets an empty answer, and its
- * provisional prompt-prefix names are ignored. Claude threads get the ` ✳️` suffix.
+ * stock turn on the title model writes the title. Desktop skips its automatic title if the chat already
+ * has a name. The provisional name also lets Desktop validate a manual rename while CCodex is working.
+ * Claude threads get the ` ✳️` suffix.
  */
 export class Titles {
   /** New threads waiting for their first turn. */
   private readonly fresh = new Map<string, number>();
   /** Threads whose title is being written. */
   private readonly generating = new Set<string>();
-  /** First prompt of recently titled threads (collapsed), to recognize Desktop's prompt-prefix names. */
+  private readonly desktopProvisional = new Set<string>();
+  private readonly writing = new Map<string, Promise<unknown>>();
+  /** First prompts for older clients that still send prompt-prefix names. */
   private readonly prompts = new Map<string, string>();
 
   public constructor(private readonly gateway: Gateway) {}
 
   public track(threadId: string): void {
     const now = Date.now();
-    for (const [id, at] of this.fresh) if (now - at > TRACK_MS) this.fresh.delete(id);
+    for (const [id, at] of this.fresh) {
+      if (now - at <= TRACK_MS) continue;
+      this.fresh.delete(id);
+      this.desktopProvisional.delete(id);
+    }
     this.fresh.set(threadId, now);
   }
 
@@ -36,22 +44,80 @@ export class Titles {
 
   /** Stock `thread/started` as seen by the internal connection. */
   public observe(thread: Thread | undefined): void {
-    if (!this.gateway.config.renamePrompt || !thread || thread.ephemeral || thread.forkedFromId || thread.parentThreadId) return;
+    if (!this.gateway.config.renamePrompt || !thread || thread.name || thread.ephemeral || thread.forkedFromId || thread.parentThreadId) return;
     if (this.gateway.meta.hidden(thread.id) || this.gateway.meta.rewrites.has(thread.id)) return;
     this.track(thread.id);
   }
 
-  public onTurnStart(threadId: string, params: JsonObject): void {
-    if (!this.gateway.config.renamePrompt || !this.fresh.delete(threadId)) return;
-    const text = inputText(params.input ?? []).trim();
-    if (!text) return;
-    this.prompts.set(threadId, collapse(text));
-    this.generating.add(threadId);
-    void this.generate(threadId, text).catch((error: unknown) =>
-      this.gateway.logger.warn("titles.failed", { threadId, error: String(error) })).finally(() => this.generating.delete(threadId));
+  /** Both Desktop name writes have the same RPC shape. Claim the name before Desktop schedules its own. */
+  public reserveDesktopTitle<T extends { thread: Thread }>(connection: Connection, result: T): T {
+    const { thread } = result;
+    this.observe(thread);
+    if (thread.name || thread.ephemeral || thread.forkedFromId || thread.parentThreadId || !this.fresh.has(thread.id)) return result;
+    this.desktopProvisional.add(thread.id);
+    // The creation response may initialize Desktop's local title from its own draft.
+    setImmediate(() => this.announceProvisional(connection, thread.id));
+    return this.withProvisionalTitle(result);
   }
 
-  private async generate(threadId: string, text: string): Promise<void> {
+  public hasProvisionalTitle(threadId: string): boolean {
+    return this.desktopProvisional.has(threadId);
+  }
+
+  /** Desktop reads the current name before a manual rename. Keep the provisional name off disk. */
+  public withProvisionalTitle<T extends { thread: Thread }>(result: T): T {
+    const { thread } = result;
+    if (thread.name || !this.hasProvisionalTitle(thread.id)) return result;
+    return { ...result, thread: { ...thread, name: DESKTOP_PROVISIONAL_TITLE } };
+  }
+
+  private announceProvisional(connection: Connection, threadId: string): void {
+    if (this.desktopProvisional.has(threadId)) {
+      connection.notify("thread/name/updated", { threadId, threadName: DESKTOP_PROVISIONAL_TITLE });
+    }
+  }
+
+  public onTurnStart(connection: Connection, threadId: string, params: JsonObject): void {
+    if (!this.gateway.config.renamePrompt || !this.fresh.delete(threadId)) return;
+    const text = inputText(params.input ?? []).trim();
+    if (!text) {
+      this.desktopProvisional.delete(threadId);
+      return;
+    }
+    if (this.desktopProvisional.has(threadId)) this.announceProvisional(connection, threadId);
+    else this.prompts.set(threadId, collapse(text));
+    this.generating.add(threadId);
+    void this.finishTitle(threadId, text).catch((error: unknown) =>
+      this.gateway.logger.warn("titles.failed", { threadId, error: String(error) }))
+      .finally(() => {
+        this.generating.delete(threadId);
+        this.desktopProvisional.delete(threadId);
+      });
+  }
+
+  private async finishTitle(threadId: string, text: string): Promise<void> {
+    const generated = await this.generate(text).catch((error: unknown) => {
+      this.gateway.logger.warn("titles.generation-failed", { threadId, error: String(error) });
+      return "";
+    });
+    const fallback = this.desktopProvisional.has(threadId) ? Array.from(collapse(text)).slice(0, 60).join("") : "";
+    const title = generated || fallback;
+    if (!title || !this.generating.has(threadId)) return;
+    await this.writeName(threadId, this.gateway.claude.owns(threadId) ? `${title} ✳️` : title);
+  }
+
+  private async writeName(threadId: string, name: string): Promise<void> {
+    const written = this.gateway.claude.owns(threadId) ? this.gateway.claude.rename(threadId, name)
+      : this.gateway.stock.request("thread/name/set", { threadId, name });
+    this.writing.set(threadId, written);
+    try {
+      await written;
+    } finally {
+      this.writing.delete(threadId);
+    }
+  }
+
+  private async generate(text: string): Promise<string> {
     const { thread } = await this.gateway.stock.request("thread/start", {
       model: await this.model(), ephemeral: true, approvalPolicy: "never", sandbox: "read-only",
     });
@@ -62,11 +128,7 @@ export class Titles {
     } finally {
       void this.gateway.stock.request("thread/unsubscribe", { threadId: thread.id }).catch(() => undefined);
     }
-    title = collapse(title.split("\n").find((line) => line.trim()) ?? "").replace(/^["'`*_]+|["'`*_]+$/gu, "");
-    // The user named the thread meanwhile.
-    if (!title || !this.generating.has(threadId)) return;
-    if (this.gateway.claude.owns(threadId)) await this.gateway.claude.rename(threadId, `${title} ✳️`);
-    else await this.gateway.stock.request("thread/name/set", { threadId, name: title });
+    return collapse(title.split("\n").find((line) => line.trim()) ?? "").replace(/^["'`*_]+|["'`*_]+$/gu, "");
   }
 
   private async model(): Promise<string | undefined> {
@@ -92,8 +154,13 @@ export class Titles {
     const name = collapse(String(params.name ?? "")).replace(/…$/u, "").trim();
     const prompt = this.prompts.get(params.threadId);
     if (prompt && name && prompt.includes(name)) return {};
-    // A name the user gives wins over the title still being written.
-    this.generating.delete(params.threadId);
+    const threadId: string = params.threadId;
+    this.fresh.delete(threadId);
+    this.generating.delete(threadId);
+    this.desktopProvisional.delete(threadId);
+    this.prompts.delete(threadId);
+    // If the automatic write already started, put the user's write after it.
+    await this.writing.get(threadId)?.catch(() => undefined);
     return this.gateway.threadRequest(connection, "thread/name/set", params);
   }
 }

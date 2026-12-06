@@ -1893,6 +1893,45 @@ describe("titles (rename_prompt)", () => {
   });
   afterEach(async () => { await gateway.stop(); });
 
+  it.each([["gpt-6-luna", "🦊 Fox Title"], [CLAUDE, "🦊 Fox Title ✳️"]])(
+    "publishes a provisional Desktop title without saving it, then names the %s chat",
+    async (model, title) => {
+      const desktop = await gateway.connect("codex_desktop", "Codex Desktop");
+      const { thread } = await desktop.request("thread/start", { model, cwd: "/work" });
+      expect(thread.name).toBe("New chat");
+      await desktop.waitFor("thread/name/updated", (params) => params.threadId === thread.id && params.threadName === thread.name);
+      expect((await desktop.request("thread/read", { threadId: thread.id })).thread.name).toBe(thread.name);
+      expect((await client.request("thread/read", { threadId: thread.id })).thread.name).toBeNull();
+      await desktop.turn(thread.id, "please refactor the parser module");
+      await desktop.waitFor("thread/name/updated", (params) => params.threadId === thread.id && params.threadName === title);
+      expect((await desktop.request("thread/read", { threadId: thread.id })).thread.name).toBe(title);
+    },
+  );
+
+  it.each(["gpt-6-luna", CLAUDE])("preserves a Desktop user's rename while naming a %s chat", async (model) => {
+    const desktop = await gateway.connect("codex_desktop", "Codex Desktop");
+    const { thread } = await desktop.request("thread/start", { model, cwd: "/work" });
+    const prompt = "a slow title for the parser";
+    await desktop.turn(thread.id, prompt);
+    const beforeRename = await desktop.request("thread/read", { threadId: thread.id });
+    expect(beforeRename.thread.name).toBe("New chat");
+    // This is also a prefix of the first prompt. On this path it is a deliberate user edit.
+    const manual = "a slow title";
+    await desktop.request("thread/name/set", { threadId: thread.id, name: manual });
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect((await desktop.request("thread/read", { threadId: thread.id })).thread.name).toBe(manual);
+  });
+
+  it("preserves a Desktop name set before the first turn and leaves temporary chats unnamed", async () => {
+    const desktop = await gateway.connect("codex_desktop", "Codex Desktop");
+    const { thread: temporary } = await desktop.request("thread/start", { model: "gpt-6-luna", cwd: "/work", ephemeral: true });
+    expect(temporary.name).toBeNull();
+    const { thread } = await desktop.request("thread/start", { model: "gpt-6-luna", cwd: "/work" });
+    await desktop.request("thread/name/set", { threadId: thread.id, name: "Named before sending" });
+    await desktop.turn(thread.id, "first message");
+    expect((await desktop.request("thread/read", { threadId: thread.id })).thread.name).toBe("Named before sending");
+  });
+
   it("names new threads with the title model; ✳️ for Claude; ignores Desktop's prompt-prefix names", async () => {
     const stock = await stockThread();
     await client.turn(stock, "please refactor the parser module");

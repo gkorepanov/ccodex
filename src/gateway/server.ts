@@ -7,7 +7,7 @@ import { ClaudeThreads } from "../claude/threads.js";
 import type { Config } from "../config.js";
 import { Logger, RpcRecorder } from "../log.js";
 import { Meta } from "../meta.js";
-import { invalidRequest, RpcFailure, type JsonObject } from "../protocol/codex.js";
+import { invalidRequest, RpcFailure, type JsonObject, type Thread } from "../protocol/codex.js";
 import { Catalog } from "./catalog.js";
 import { Connection } from "./connection.js";
 import { Lineages } from "./lineage.js";
@@ -174,12 +174,19 @@ export class Gateway {
   }
 
   /** Handler for a request that carries a thread (or starts one); undefined = raw passthrough to stock. */
-  public threadHandler(connection: Connection, method: string, params: JsonObject): Handler | undefined {
+  public threadHandler(connection: Connection, method: string, params: JsonObject, trace?: unknown): Handler | undefined {
     const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
     if (method === "thread/start") {
-      if (!this.claude.isClaudeModel(params.model)) return undefined;
-      connection.provider = "claude";
-      return (conn, p) => this.claude.handle(conn, method, p);
+      const claude = this.claude.isClaudeModel(params.model);
+      if (claude) connection.provider = "claude";
+      if (connection.desktop && this.config.renamePrompt && params.ephemeral !== true) {
+        return async (conn, p) => {
+          const result = claude ? await this.claude.handle(conn, method, p) as { thread: Thread }
+            : await conn.upstream.request<{ thread: Thread }>(method, p, trace);
+          return this.titles.reserveDesktopTitle(conn, result);
+        };
+      }
+      return claude ? (conn, p) => this.claude.handle(conn, method, p) : undefined;
     }
     if (!threadId) return undefined;
     // A row a client kept from a backend's announcement or listing: gone, as stock says. Only the deletion news drops
@@ -197,14 +204,20 @@ export class Gateway {
     if ((method === "turn/start" || method === "turn/steer" || method === "thread/queue/add") && isStatusCommand(params)) {
       return (conn, p) => statusCommand(this, conn, method, p);
     }
-    if (method === "turn/start") {
+    if (method === "turn/start" || (method === "turn/addUserMessage" && this.titles.hasProvisionalTitle(threadId))) {
       if (params.turnTrigger === "thread_title" && this.config.renamePrompt) {
         return (conn, p) => this.titles.answerDesktopTitleTurn(conn, p);
       }
-      this.titles.onTurnStart(threadId, params);
+      this.titles.onTurnStart(connection, threadId, params);
     }
     if (method === "thread/name/set" && this.config.renamePrompt) {
       return (conn, p) => this.titles.nameSet(conn, p);
+    }
+    if (method === "thread/read" && connection.desktop && this.titles.hasProvisionalTitle(threadId)) {
+      return async (conn, p) => {
+        const result = await this.threadRequest(conn, method, p, trace) as { thread: Thread };
+        return this.titles.withProvisionalTitle(result);
+      };
     }
     return this.ownerHandler(connection, method, params);
   }
@@ -224,9 +237,9 @@ export class Gateway {
     return undefined;
   }
 
-  public threadRequest(connection: Connection, method: string, params: JsonObject): Promise<unknown> {
+  public threadRequest(connection: Connection, method: string, params: JsonObject, trace?: unknown): Promise<unknown> {
     const handler = this.ownerHandler(connection, method, params);
-    return handler ? handler(connection, params) : connection.upstream.request(method, params);
+    return handler ? handler(connection, params) : connection.upstream.request(method, params, trace);
   }
 
   /** Stock→client frame; undefined drops it. */
@@ -293,6 +306,7 @@ export class Gateway {
     const on = (method: string, handler: Handler) => this.handlers.set(method, handler);
     on("initialize", async (connection, params) => {
       connection.clientName = params?.clientInfo?.name;
+      connection.desktop = params?.clientInfo?.title === "Codex Desktop";
       const result = await connection.upstream.request("initialize", params);
       if (connection.clientName === "codex-backend") {
         setImmediate(() => void this.catalog.announce(connection).catch((error: unknown) =>

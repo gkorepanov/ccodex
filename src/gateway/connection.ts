@@ -24,6 +24,7 @@ type Handler = (connection: Connection, params: any) => Promise<unknown>;
 export class Connection {
   public readonly id = randomUUID();
   public clientName?: string;
+  public desktop = false;
   /** Provider of the thread this client last worked in (rate limits follow it). */
   public provider: Provider = "codex";
   /** Ephemeral threads this client is creating: only their creator hears of them (stock tells every client). */
@@ -146,7 +147,7 @@ export class Connection {
       this.forward(text);
       return;
     }
-    const handler = this.route(message.method, message.params ?? {});
+    const handler = this.route(message.method, message.params ?? {}, message.trace);
     if (!handler) {
       this.forward(text);
       return;
@@ -160,7 +161,7 @@ export class Connection {
     );
   }
 
-  private route(method: string, params: JsonObject): Handler | undefined {
+  private route(method: string, params: JsonObject, trace?: unknown): Handler | undefined {
     const gateway = this.gateway;
     const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
     const own = gateway.handlers.get(method);
@@ -169,7 +170,7 @@ export class Connection {
       const { threadId: _, ...rest } = params;
       return () => this.upstream.request(method, rest);
     }
-    return gateway.threadHandler(this, method, params);
+    return gateway.threadHandler(this, method, params, trace);
   }
 
   private onStockText(text: string): void {
